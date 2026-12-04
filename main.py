@@ -1,98 +1,93 @@
 #!/usr/bin/env python3
-"""Entry point for the news-image-20261204 submission.
+"""news-image entrypoint: validate and copy the committed poster.
 
-Copies the pre-rendered poster (entry.png, produced by image generation
-and resized/quantized locally to 1024x1024) into the output directory
-expected by the grader, verifying the file is a genuine 1024x1024 PNG
-first -- magic bytes, IHDR dimensions and colour layout, and a proper
-IEND trailer.
+Reads entry.png next to this file, validates that it is a real
+1024x1024 PNG poster (magic bytes, IHDR dimensions and colour type,
+IEND trailer), then copies it byte-for-byte to
+$MAKEFUN_OUTPUT_DIR/entry.png (default /output/entry.png).
 
-Only the standard library is used. No arguments are needed:
-
-    MAKEFUN_OUTPUT_DIR=/some/dir python3 main.py
-
-When MAKEFUN_OUTPUT_DIR is unset (or empty) the output goes to /output.
+Pure Python standard library only. Exit 0 on success, non-zero
+with a clear error message on bad input.
 """
 
 import os
 import struct
 import sys
+import zlib
+from pathlib import Path
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-POSTER_NAME = "entry.png"
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 EXPECTED_WIDTH = 1024
 EXPECTED_HEIGHT = 1024
-PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-IEND_TAIL = b"\x00\x00\x00\x00IEND\xaeB`\x82"
-# IHDR colour types we accept: 2 = truecolour RGB, 6 = RGBA, 3 = palette.
-ACCEPTED_COLOUR_TYPES = (2, 3, 6)
+ACCEPTED_COLOUR_TYPES = {2, 3, 6}
 
 
 def fail(message):
     print(f"error: {message}", file=sys.stderr)
-    raise SystemExit(1)
+    return 1
 
 
-def check_png_header(blob, src):
-    """Reject anything that is not a real PNG with a valid IHDR chunk."""
-    if len(blob) < 33:
-        fail(f"{src}: file is {len(blob)} bytes, too short to be a PNG")
-    if blob[:8] != PNG_MAGIC:
-        fail(f"{src}: does not start with the PNG magic bytes")
-    length, ctype = struct.unpack(">I4s", blob[8:16])
-    if ctype != b"IHDR":
-        fail(f"{src}: first chunk is {ctype!r}, expected IHDR")
-    if length != 13:
-        fail(f"{src}: IHDR chunk length is {length}, expected 13")
-    width, height, depth, colour = struct.unpack(">IIBB", blob[16:26])
-    if (width, height) != (EXPECTED_WIDTH, EXPECTED_HEIGHT):
-        fail(f"{src}: poster is {width}x{height}, expected "
-             f"{EXPECTED_WIDTH}x{EXPECTED_HEIGHT}")
-    if depth != 8:
-        fail(f"{src}: bit depth is {depth}, expected 8")
-    if colour not in ACCEPTED_COLOUR_TYPES:
-        fail(f"{src}: colour type {colour} is not RGB, palette or RGBA")
-    if not blob.endswith(IEND_TAIL):
-        fail(f"{src}: missing the IEND trailer, file looks truncated")
-
-
-def place_poster():
-    src = os.path.join(HERE, POSTER_NAME)
-    if not os.path.isfile(src):
-        fail(f"poster not found next to this script: {src}")
+def main():
+    here = Path(__file__).resolve().parent
+    source = here / "entry.png"
 
     try:
-        with open(src, "rb") as fh:
-            blob = fh.read()
+        data = source.read_bytes()
     except OSError as exc:
-        fail(f"cannot read poster {src}: {exc}")
-    check_png_header(blob, src)
+        return fail(f"cannot read {source}: {exc}")
 
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    try:
-        os.makedirs(out_dir, exist_ok=True)
-    except OSError as exc:
-        fail(f"cannot create output directory {out_dir}: {exc}")
-    dst = os.path.join(out_dir, POSTER_NAME)
-    try:
-        with open(dst, "wb") as fh:
-            fh.write(blob)
-        os.chmod(dst, 0o644)
-    except OSError as exc:
-        fail(f"cannot write poster to {dst}: {exc}")
+    if len(data) < 8 or data[:8] != PNG_MAGIC:
+        return fail("entry.png is not a PNG file (bad magic bytes)")
 
-    try:
-        with open(dst, "rb") as fh:
-            placed = fh.read()
-    except OSError as exc:
-        fail(f"cannot re-read written poster {dst}: {exc}")
-    if placed != blob:
-        fail(f"written poster {dst} differs from the source poster")
-    if oct(os.stat(dst).st_mode & 0o777) != "0o644":
-        fail(f"written poster {dst} does not have mode 0644")
+    if len(data) < 8 + 8 + 13 + 4:
+        return fail("entry.png is too short to contain an IHDR chunk")
 
-    print(f"placed {POSTER_NAME} ({len(blob)} bytes) -> {dst}")
+    ihdr_len = struct.unpack(">I", data[8:12])[0]
+    ihdr_type = data[12:16]
+    if ihdr_type != b"IHDR" or ihdr_len != 13:
+        return fail("first chunk is not a 13-byte IHDR chunk")
+
+    # CRC32 over the IHDR chunk type + data must match the stored CRC,
+    # so a corrupted header is rejected instead of silently copied.
+    stored_crc = struct.unpack(">I", data[29:33])[0]
+    actual_crc = zlib.crc32(data[12:29]) & 0xFFFFFFFF
+    if stored_crc != actual_crc:
+        return fail(
+            f"IHDR CRC mismatch: stored 0x{stored_crc:08x}, "
+            f"computed 0x{actual_crc:08x}"
+        )
+
+    width, height, bit_depth, colour_type = struct.unpack(
+        ">IIBB", data[16:26]
+    )
+    if width != EXPECTED_WIDTH or height != EXPECTED_HEIGHT:
+        return fail(
+            f"IHDR dimensions are {width}x{height}, "
+            f"expected {EXPECTED_WIDTH}x{EXPECTED_HEIGHT}"
+        )
+    if colour_type not in ACCEPTED_COLOUR_TYPES:
+        return fail(
+            f"IHDR colour type is {colour_type}, "
+            f"expected one of {sorted(ACCEPTED_COLOUR_TYPES)}"
+        )
+
+    if len(data) < 12 or data[-12:-8] != b"\x00\x00\x00\x00":
+        return fail("entry.png has no proper IEND trailer")
+    if data[-8:-4] != b"IEND":
+        return fail("entry.png has no proper IEND trailer")
+
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    output_path = Path(output_dir) / "entry.png"
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(data)
+        os.chmod(output_path, 0o644)
+    except OSError as exc:
+        return fail(f"cannot write {output_path}: {exc}")
+
+    print(f"wrote {output_path} ({len(data)} bytes, {width}x{height})")
+    return 0
 
 
 if __name__ == "__main__":
-    place_poster()
+    sys.exit(main())
